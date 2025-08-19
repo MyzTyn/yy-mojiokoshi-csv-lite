@@ -1,0 +1,7 @@
+/target
+/y字幕
+*.csv
+dhat-heap.json
+flamegraph.svg
+ytime
+.DS_Store

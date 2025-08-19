@@ -1,9 +1,9 @@
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime};
 use encoding_rs::SHIFT_JIS;
 use std::collections::HashMap;
-use std::fmt::Write;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::Write;
+use std::io::{BufRead, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -54,50 +54,54 @@ fn process_file(path: &Path, buf: &mut Vec<u8>) -> std::io::Result<Record> {
     let file = fs::File::open(path)?;
     let mut reader = BufReader::new(file);
 
-    // Skip the first line
+    // Skip first line
     reader.skip_until(b'\n')?;
 
-    // date
-    reader.read_until(b'\n', buf)?;
-    let date_str = SHIFT_JIS.decode_without_bom_handling(buf).0;
-    let date = NaiveDateTime::parse_from_str(
-        date_str
-            .strip_prefix("開催日時:")
-            .ok_or(std::io::ErrorKind::InvalidData)?
-            .trim(),
-        "%Y/%m/%d %H:%M:%S",
-    )
-    .map_err(|_| std::io::ErrorKind::InvalidData)?; // convert parse error
-
+    // Read date + duration lines into the same buffer
     buf.clear();
+    reader.read_until(b'\n', buf)?; // date line
+    reader.read_until(b'\n', buf)?; // duration line
 
-    // duration
-    reader.read_until(b'\n', buf)?;
-    let dur_str = SHIFT_JIS.decode_without_bom_handling(buf).0;
-    let duration = parse_duration(
-        dur_str
-            .strip_prefix("録音時間:")
-            .ok_or(std::io::ErrorKind::InvalidData)?,
-    )
-    .ok_or(std::io::ErrorKind::InvalidData)?;
+    let text = SHIFT_JIS.decode_without_bom_handling(buf).0;
+    let mut lines = text.lines();
+
+    // parse date
+    let date_line = lines
+        .next()
+        .ok_or(std::io::ErrorKind::InvalidData)?
+        .strip_prefix("開催日時:")
+        .ok_or(std::io::ErrorKind::InvalidData)?
+        .trim();
+    let date = NaiveDateTime::parse_from_str(date_line, "%Y/%m/%d %H:%M:%S")
+        .map_err(|_| std::io::ErrorKind::InvalidData)?;
+
+    // parse duration
+    let duration_line = lines
+        .next()
+        .ok_or(std::io::ErrorKind::InvalidData)?
+        .strip_prefix("録音時間:")
+        .ok_or(std::io::ErrorKind::InvalidData)?;
+    let duration = parse_duration(duration_line).ok_or(std::io::ErrorKind::InvalidData)?;
 
     Ok(Record { date, duration })
 }
 
-#[global_allocator]
-static ALLOC: dhat::Alloc = dhat::Alloc;
+// #[global_allocator]
+// static ALLOC: dhat::Alloc = dhat::Alloc;
 
 fn main() -> std::io::Result<()> {
-    let _profiler = dhat::Profiler::new_heap();
+    // let start = std::time::Instant::now();
+    // let _profiler = dhat::Profiler::new_heap();
     // Determine the folder where the binary is located
-    // let exe_path = std::env::current_exe()?;
-    // let exe_dir = exe_path.parent().unwrap_or_else(|| Path::new("."));
+    let exe_path = std::env::current_exe()?;
+    let exe_dir = exe_path.parent().unwrap_or_else(|| Path::new("."));
 
     // Dev Only
-    let exe_dir = std::env::current_dir()?;
+    // let exe_dir = std::env::current_dir()?;
 
     // Use the binary folder as base for your "y字幕" folder
     let dir_path: PathBuf = exe_dir.join("y字幕");
+    // let dir_path: PathBuf = exe_dir.join("test_records");
 
     let dir_entries = fs::read_dir(dir_path)?;
     let files: Vec<_> = dir_entries
@@ -106,97 +110,22 @@ fn main() -> std::io::Result<()> {
         .collect();
 
     let mut records = Vec::with_capacity(files.len());
-    let mut buf: Vec<u8> = Vec::with_capacity(32);
+    let mut buf: Vec<u8> = Vec::with_capacity(64);
 
     for entry in files {
         let path = entry.path();
         match process_file(&path, &mut buf) {
             Ok(record) => records.push(record),
-            _ => eprintln!("ファイルの処理中にエラーが発生しました: {:?}", path),
+            Err(e) => eprintln!("ファイルの処理中にエラーが発生しました: {:?} {}", path, e),
         }
         buf.clear();
     }
 
-    export_to_csv(&records, &exe_dir)?;
+    // export_to_csv(&records, &exe_dir)?;
+    export_to_csv_fast(&records, &exe_dir)?;
 
-    Ok(())
-}
-
-fn export_to_csv(records: &[Record], out_dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(out_dir)?;
-    let mut scratch = String::with_capacity(32); // reused buffer for formatting
-
-    // 月ごとにグループ化
-    let mut monthly: HashMap<(i32, u32), Vec<&Record>> = HashMap::new();
-    for rec in records {
-        let key = (rec.date.year(), rec.date.month());
-        monthly.entry(key).or_default().push(rec);
-    }
-
-    for ((year, month), recs) in monthly {
-        let filename = out_dir.join(format!("{}-{:02}.csv", year, month));
-        let mut wtr = csv::WriterBuilder::new()
-            .flexible(true)
-            .from_path(filename)?;
-
-        // ヘッダ
-        wtr.write_record(&["日付", "合計時間", "各録音時間"])?;
-
-        // 日ごとにまとめ、日合計を計算
-        let mut daily: HashMap<NaiveDate, (Vec<&Record>, Duration)> = HashMap::new();
-        for rec in recs {
-            let entry = daily.entry(rec.date.date()).or_default();
-            entry.0.push(rec);
-            entry.1 = entry.1 + rec.duration;
-        }
-
-        // 日付でソート
-        let mut days: Vec<_> = daily.keys().collect();
-        days.sort();
-
-        let mut monthly_total = Duration::zero();
-
-        for day in days {
-            let (recs_in_day, daily_total) = &daily[day];
-            monthly_total = monthly_total + *daily_total;
-
-            // allocate exactly: 1 (date) + 1 (total) + recordings
-            let mut record_buffer = Vec::with_capacity(2 + recs_in_day.len());
-
-            // 日付
-            scratch.clear();
-            write!(&mut scratch, "{}", day.format("%Y/%m/%d"))
-                .map_err(|_| std::io::ErrorKind::InvalidInput)?;
-            record_buffer.push(scratch.clone());
-
-            // 日合計
-            scratch.clear();
-            let (th, tm, ts) = duration_hms(*daily_total);
-            write!(&mut scratch, "{}:{:02}:{:02}", th, tm, ts)
-                .map_err(|_| std::io::ErrorKind::InvalidInput)?;
-            record_buffer.push(scratch.clone());
-
-            // 各録音時間
-            for r in recs_in_day {
-                scratch.clear();
-                let (h, m, s) = duration_hms(r.duration);
-                write!(&mut scratch, "{}:{:02}:{:02}", h, m, s)
-                    .map_err(|_| std::io::ErrorKind::InvalidInput)?;
-                record_buffer.push(scratch.clone());
-            }
-
-            wtr.write_record(&record_buffer)?;
-        }
-
-        // 月合計
-        scratch.clear();
-        let (mh, mm, ms) = duration_hms(monthly_total);
-        write!(&mut scratch, "{}:{:02}:{:02}", mh, mm, ms)
-            .map_err(|_| std::io::ErrorKind::InvalidInput)?;
-        wtr.write_record(&["合計".to_string(), scratch.clone()])?;
-
-        wtr.flush()?;
-    }
+    // let elapsed = start.elapsed(); // stop timer
+    // println!("処理完了: {:?}秒", elapsed.as_secs_f64());
 
     Ok(())
 }
@@ -207,4 +136,114 @@ fn duration_hms(d: Duration) -> (i64, i64, i64) {
     let m = (d - Duration::hours(h)).num_minutes();
     let s = (d - Duration::hours(h) - Duration::minutes(m)).num_seconds();
     (h, m, s)
+}
+
+fn export_to_csv_fast(records: &[Record], out_dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+
+    // 月ごとにグループ化
+    let mut monthly: HashMap<(i32, u32), Vec<&Record>> = HashMap::new();
+    for rec in records {
+        let key = (rec.date.year(), rec.date.month());
+        monthly.entry(key).or_default().push(rec);
+    }
+
+    let mut scratch = [0u8; 1024 * 3]; // per-row buffer
+
+    for ((year, month), recs) in monthly {
+        let filename = out_dir.join(format!("{}-{:02}.csv", year, month));
+        let file = fs::File::create(filename)?;
+        let mut wtr = BufWriter::new(file);
+
+        // ヘッダ
+        const HEADER: &'static str = "日付,合計時間,各録音時間\n";
+        wtr.write_all(HEADER.as_bytes())?;
+
+        // 日ごとにまとめ
+        let mut daily: HashMap<NaiveDate, (Vec<&Record>, Duration)> = HashMap::new();
+        for rec in recs {
+            let entry = daily.entry(rec.date.date()).or_default();
+            entry.0.push(rec);
+            entry.1 = entry.1 + rec.duration;
+        }
+
+        let mut days: Vec<_> = daily.keys().collect();
+        days.sort();
+
+        let mut monthly_total = Duration::zero();
+
+        for day in days {
+            let (recs_in_day, daily_total) = &daily[day];
+            monthly_total = monthly_total + *daily_total;
+
+            let mut cursor = 0;
+
+            // 日付
+            write_int(&mut scratch, &mut cursor, day.year() as i64, false);
+            scratch[cursor] = b'/';
+            cursor += 1;
+            write_int(&mut scratch, &mut cursor, day.month() as i64, true);
+            scratch[cursor] = b'/';
+            cursor += 1;
+            write_int(&mut scratch, &mut cursor, day.day() as i64, true);
+            scratch[cursor] = b',';
+            cursor += 1;
+
+            // 日合計
+            let (th, tm, ts) = duration_hms(*daily_total);
+            write_duration(&mut scratch, &mut cursor, th, tm, ts);
+
+            // 各録音時間
+            for r in recs_in_day {
+                scratch[cursor] = b',';
+                cursor += 1;
+                let (h, m, s) = duration_hms(r.duration);
+                write_duration(&mut scratch, &mut cursor, h, m, s);
+            }
+
+            scratch[cursor] = b'\n';
+            cursor += 1;
+            wtr.write_all(&scratch[..cursor])?;
+        }
+
+        // 月合計
+        let mut cursor = 0;
+        const TOTAL_LABEL: &'static str = "合計,";
+        scratch[cursor..cursor + TOTAL_LABEL.len()].copy_from_slice(TOTAL_LABEL.as_bytes());
+        cursor += TOTAL_LABEL.len();
+
+        let (mh, mm, ms) = duration_hms(monthly_total);
+        write_duration(&mut scratch, &mut cursor, mh, mm, ms);
+
+        scratch[cursor] = b'\n';
+        cursor += 1;
+        wtr.write_all(&scratch[..cursor])?;
+
+        wtr.flush()?;
+    }
+
+    Ok(())
+}
+
+#[inline(always)]
+fn write_int(buf: &mut [u8], cursor: &mut usize, val: i64, pad: bool) {
+    if pad && val < 10 {
+        buf[*cursor] = b'0';
+        *cursor += 1;
+    }
+    let mut itoa_buf = itoa::Buffer::new();
+    let s = itoa_buf.format(val);
+    buf[*cursor..*cursor + s.len()].copy_from_slice(s.as_bytes());
+    *cursor += s.len();
+}
+
+#[inline(always)]
+fn write_duration(buf: &mut [u8], cursor: &mut usize, h: i64, m: i64, s: i64) {
+    write_int(buf, cursor, h, false);
+    buf[*cursor] = b':';
+    *cursor += 1;
+    write_int(buf, cursor, m, true);
+    buf[*cursor] = b':';
+    *cursor += 1;
+    write_int(buf, cursor, s, true);
 }
